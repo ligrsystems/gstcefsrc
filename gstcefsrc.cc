@@ -1211,6 +1211,8 @@ static GstFlowReturn gst_cef_src_create(GstPushSrc *push_src, GstBuffer **buf)
   GList *tmp;
   GstClockTime locked_rt = GST_CLOCK_TIME_NONE;
   GstBuffer *tagged = NULL;
+  GList *audio_events;
+  GstBufferList *audio_buffers;
 
   GST_OBJECT_LOCK (src);
 
@@ -1228,9 +1230,16 @@ static GstFlowReturn gst_cef_src_create(GstPushSrc *push_src, GstBuffer **buf)
     }
   }
 
-  if (src->audio_events) {
-    GList *audio_events = src->audio_events;
-    src->audio_events = NULL;
+  /* Take the audio events and the audio packets together, under the lock, so a
+   * packet never reaches the demuxer before the stream-start event that
+   * describes it. Events and packets that arrive while the lock is released
+   * below go out with the next frame. */
+  audio_events = src->audio_events;
+  src->audio_events = NULL;
+  audio_buffers = src->audio_buffers;
+  src->audio_buffers = NULL;
+
+  if (audio_events) {
     GST_OBJECT_UNLOCK (src);
 
     for (tmp = audio_events; tmp; tmp = tmp->next) {
@@ -1248,14 +1257,14 @@ static GstFlowReturn gst_cef_src_create(GstPushSrc *push_src, GstBuffer **buf)
     *buf = gst_buffer_copy (src->current_buffer);
   } else {
     GST_OBJECT_UNLOCK (src);
+    if (audio_buffers)
+      gst_buffer_list_unref (audio_buffers);
     GST_ERROR_OBJECT (src, "No current buffer available");
     return GST_FLOW_ERROR;
   }
 
-  if (src->audio_buffers) {
-    gst_buffer_add_cef_audio_meta (*buf, src->audio_buffers);
-    src->audio_buffers = NULL;
-  }
+  if (audio_buffers)
+    gst_buffer_add_cef_audio_meta (*buf, audio_buffers);
 
   if (src->frame_lock || src->frame_tag) {
     GST_BUFFER_PTS (*buf) = locked_rt;
