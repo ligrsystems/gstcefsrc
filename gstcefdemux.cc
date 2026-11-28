@@ -183,6 +183,7 @@ gst_cef_demux_update_audio_caps (GstCefDemux *demux, const GstStructure *s)
       "channel-mask", GST_TYPE_BITMASK, gst_audio_channel_get_fallback_mask (channels),
       "layout", G_TYPE_STRING, "interleaved",
       NULL);
+  gst_audio_info_from_caps (&demux->audio_info, caps);
   event = gst_event_new_caps (caps);
   gst_pad_push_event (demux->asrcpad, event);
   gst_caps_unref (caps);
@@ -196,6 +197,8 @@ gst_cef_demux_chain (GstPad * pad, GstObject * parent, GstBuffer * buffer)
   gpointer state = NULL;
   GList *tmp;
   GstFlowReturn ret = GST_FLOW_OK;
+  GstClockTime pts;
+  GstClockTime dur;
 
   gst_cef_demux_push_events (demux);
 
@@ -214,30 +217,35 @@ gst_cef_demux_chain (GstPad * pad, GstObject * parent, GstBuffer * buffer)
 
     push_data.demux = demux;
     push_data.flow_combiner = demux->flow_combiner;
+    push_data.combined = GST_FLOW_OK;
     gst_buffer_list_foreach (ameta->buffers, (GstBufferListFunc) gst_cef_demux_push_audio_buffer, &push_data);
     if (push_data.combined != GST_FLOW_OK) {
       ret = push_data.combined;
+      gst_buffer_unref (buffer);
       goto done;
     }
   }
 
+  pts = GST_BUFFER_PTS (buffer);
+  dur = GST_BUFFER_DURATION (buffer);
+
   ret = gst_flow_combiner_update_pad_flow (demux->flow_combiner, demux->vsrcpad,
       gst_pad_push (demux->vsrcpad, buffer));
 
-  if (!GST_CLOCK_TIME_IS_VALID(demux->last_audio_time) || demux->last_audio_time < GST_BUFFER_PTS (buffer)) {
+  if (!GST_CLOCK_TIME_IS_VALID(demux->last_audio_time) || demux->last_audio_time < pts) {
     GstClockTime duration, timestamp;
 
     if (!GST_CLOCK_TIME_IS_VALID(demux->last_audio_time)) {
-      timestamp = GST_BUFFER_PTS (buffer);
-      duration = GST_BUFFER_DURATION (buffer);
+      timestamp = pts;
+      duration = dur;
     } else {
       timestamp = demux->last_audio_time;
-      duration = GST_BUFFER_PTS (buffer) - demux->last_audio_time;
+      duration = pts - demux->last_audio_time;
     }
 
     gst_pad_push_event (demux->asrcpad, gst_event_new_gap (timestamp, duration));
 
-    demux->last_audio_time = GST_BUFFER_PTS (buffer);
+    demux->last_audio_time = pts;
   }
 
   if (ret != GST_FLOW_OK)
@@ -361,7 +369,10 @@ gst_cef_demux_finalize (GObject *object)
 
   g_list_free_full (demux->cef_audio_stream_start_events, (GDestroyNotify) gst_event_unref);
   demux->cef_audio_stream_start_events = NULL;
+  gst_event_replace (&demux->vcaps_event, NULL);
   gst_flow_combiner_free (demux->flow_combiner);
+
+  G_OBJECT_CLASS (parent_class)->finalize (object);
 }
 
 static void
