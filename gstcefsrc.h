@@ -35,16 +35,18 @@ typedef struct _GstCefSrcClass GstCefSrcClass;
 typedef enum : guint8 {
   // browser app not yet initialized
   CEF_SRC_CLOSED            = 0,
+  // browser creation failed (CreateBrowserSync returned null)
+  CEF_SRC_FAILED            = 1,
   // browser app initialized
-  CEF_SRC_OPEN              = 1,
+  CEF_SRC_OPEN              = 2,
   // following states only possible if `listen_for_js_signals`:
   // waiting for CEF browser to send "ready" message (using window.gstSendMsg)
-  CEF_SRC_WAITING_FOR_READY = 2,
+  CEF_SRC_WAITING_FOR_READY = 3,
   // received ready signal from webpage
-  CEF_SRC_READY             = 3,
+  CEF_SRC_READY             = 4,
 } CefSrcState;
 
-#define CefSrcStateIsOpen(state) (state >= CEF_SRC_OPEN)
+#define CefSrcStateIsOpen(state) ((state) >= CEF_SRC_OPEN)
 
 struct _GstCefSrc {
   GstPushSrc parent;
