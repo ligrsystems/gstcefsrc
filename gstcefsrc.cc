@@ -238,6 +238,11 @@ class MessageHandler : public CefMessageRouterBrowserSide::Handler {
   explicit MessageHandler(GstCefSrc* src)
       : src(src) {}
 
+  void Invalidate() {
+    std::lock_guard<std::mutex> lock(mLock);
+    src = nullptr;
+  }
+
   // Called due to gstSendMsg execution in ready_test.html.
   bool OnQuery(CefRefPtr<CefBrowser> browser,
                CefRefPtr<CefFrame> frame,
@@ -246,6 +251,7 @@ class MessageHandler : public CefMessageRouterBrowserSide::Handler {
                bool persistent,
                CefRefPtr<Callback> callback) override
   {
+    std::lock_guard<std::mutex> lock(mLock);
     if (!src) return false;
 
     // TODO: do we want to make the incoming payload json??
@@ -296,6 +302,7 @@ class MessageHandler : public CefMessageRouterBrowserSide::Handler {
 
  private:
   GstCefSrc* src;
+  std::mutex mLock;
 
   DISALLOW_COPY_AND_ASSIGN(MessageHandler);
 };
@@ -313,9 +320,20 @@ class RenderHandler : public CefRenderHandler
     {
     }
 
+    void Invalidate()
+    {
+      std::lock_guard<std::mutex> lock(mLock);
+      src = nullptr;
+    }
+
     void GetViewRect(CefRefPtr<CefBrowser> browser, CefRect &rect) override
     {
-	  GST_LOG_OBJECT(src, "getting view rect");
+      std::lock_guard<std::mutex> lock(mLock);
+      if (!src) {
+        rect = CefRect(0, 0, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        return;
+      }
+      GST_LOG_OBJECT(src, "getting view rect");
       GST_OBJECT_LOCK (src);
       rect = CefRect(0, 0, src->vinfo.width ? src->vinfo.width : DEFAULT_WIDTH, src->vinfo.height ? src->vinfo.height : DEFAULT_HEIGHT);
       GST_OBJECT_UNLOCK (src);
@@ -326,6 +344,10 @@ class RenderHandler : public CefRenderHandler
       GstBuffer *new_buffer;
       guint target_width, target_height;
       gsize target_size, source_size, copy_size;
+
+      std::lock_guard<std::mutex> lock(mLock);
+      if (!src)
+        return;
 
       GST_LOG_OBJECT (src, "painting, width / height: %d %d", w, h);
 
@@ -426,12 +448,17 @@ class RenderHandler : public CefRenderHandler
     {
       if (type != PET_VIEW) return;
 
+      std::lock_guard<std::mutex> lock(mLock);
+      if (!src) return;
+
       if (!src->texture_reader) {
         src->texture_reader = new D3D11TextureReader();
       }
 
+      GST_OBJECT_LOCK (src);
       int width = GST_VIDEO_INFO_WIDTH(&src->vinfo);
       int height = GST_VIDEO_INFO_HEIGHT(&src->vinfo);
+      GST_OBJECT_UNLOCK (src);
 
       if (width <= 0 || height <= 0) return;
 
@@ -478,6 +505,7 @@ class RenderHandler : public CefRenderHandler
   private:
 
     GstCefSrc *src;
+    std::mutex mLock;
 
     IMPLEMENT_REFCOUNTING(RenderHandler);
 };
@@ -598,7 +626,16 @@ public:
 
   ~DisplayHandler() = default;
 
+  void Invalidate() {
+    std::lock_guard<std::mutex> lock(mLock);
+    src = nullptr;
+  }
+
   virtual bool OnConsoleMessage(CefRefPtr<CefBrowser>, cef_log_severity_t level, const CefString &message, const CefString &source, int line) override {
+    std::lock_guard<std::mutex> lock(mLock);
+    if (!src)
+      return false;
+
     GstDebugLevel gst_level = GST_LEVEL_NONE;
     switch (level) {
     case LOGSEVERITY_DEFAULT:
@@ -626,6 +663,7 @@ public:
 
 private:
   GstCefSrc *src;
+  std::mutex mLock;
   IMPLEMENT_REFCOUNTING(DisplayHandler);
 };
 
@@ -734,12 +772,18 @@ class BrowserClient :
 
     virtual void OnBeforeClose(CefRefPtr<CefBrowser> browser) override
     {
-      /* Drop the audio handler's element pointer before marking the browser
-       * closed: gst_cef_src_stop() waits on CEF_SRC_CLOSED before the element is
-       * freed, so invalidating here guarantees no late audio-thread callback
-       * dereferences freed memory (see AudioHandler::Invalidate). */
+      /* Drop handler element pointers before marking the browser closed:
+       * gst_cef_src_stop() waits on CEF_SRC_CLOSED before the element is
+       * freed, so invalidating here guarantees no late callback dereferences
+       * freed memory. */
       if (audio_handler)
         audio_handler->Invalidate();
+      if (render_handler)
+        render_handler->Invalidate();
+      if (display_handler)
+        display_handler->Invalidate();
+      if (browser_msg_handler_)
+        browser_msg_handler_->Invalidate();
 
       g_mutex_lock (&src->state_lock);
       src->browser = nullptr;
@@ -818,12 +862,12 @@ class BrowserClient :
   private:
     // Handles the browser side of query routing.
     CefRefPtr<CefMessageRouterBrowserSide> browser_msg_router_;
-    std::unique_ptr<CefMessageRouterBrowserSide::Handler> browser_msg_handler_;
+    std::unique_ptr<MessageHandler> browser_msg_handler_;
 
-    CefRefPtr<CefRenderHandler> render_handler;
-    /* Concrete type (not CefAudioHandler) so OnBeforeClose can call Invalidate() */
+    /* Concrete handler types so OnBeforeClose can call Invalidate() */
+    CefRefPtr<RenderHandler> render_handler;
     CefRefPtr<AudioHandler> audio_handler;
-    CefRefPtr<CefDisplayHandler> display_handler;
+    CefRefPtr<DisplayHandler> display_handler;
 
   public:
     GstCefSrc *src;
@@ -834,14 +878,19 @@ class BrowserClient :
 
 /** Browser App methods */
 
-BrowserApp::BrowserApp(GstCefSrc *src) : src(src)
+BrowserApp::BrowserApp(const GstCefSrc *src)
+  : frame_lock(src->frame_lock),
+    gpu(src->gpu),
+    chromium_debug_port(src->chromium_debug_port),
+    has_chrome_extra_flags(src->chrome_extra_flags != NULL),
+    chrome_extra_flags(src->chrome_extra_flags ? src->chrome_extra_flags : "")
 {
 }
 
 void BrowserApp::OnContextInitialized()
 {
   CEF_REQUIRE_UI_THREAD();
-  GST_INFO_OBJECT(src, "CEF context initialized - message loop is running");
+  GST_INFO("CEF context initialized - message loop is running");
 
   g_mutex_lock (&init_lock);
   context_initialized = TRUE;
@@ -889,7 +938,7 @@ void BrowserApp::OnBeforeCommandLineProcessing(const CefString &process_type,
     command_line->AppendSwitch("enable-media-stream");
     command_line->AppendSwitch("disable-dev-shm-usage"); /* https://github.com/GoogleChrome/puppeteer/issues/1834 */
     command_line->AppendSwitch("enable-begin-frame-scheduling"); /* https://bitbucket.org/chromiumembedded/cef/issues/1368 */
-    if (src->frame_lock) {
+    if (frame_lock) {
       /* Make each external BeginFrame run main frame, commit, raster and draw
        * before it produces a frame, so the paint for a request reflects the
        * page state at the time of the request (the headless deterministic
@@ -900,27 +949,27 @@ void BrowserApp::OnBeforeCommandLineProcessing(const CefString &process_type,
       command_line->AppendSwitch("disable-checker-imaging");
     }
 
-    bool gpu = src->gpu || (!!g_getenv ("GST_CEF_GPU_ENABLED"));
+    bool use_gpu = gpu || (!!g_getenv ("GST_CEF_GPU_ENABLED"));
 
 #ifdef __APPLE__
     command_line->AppendSwitch("off-screen-rendering-enabled");
-    if (gpu) {
-      GST_WARNING_OBJECT(src, "GPU rendering is known not to work on macOS. Disabling it now. See https://github.com/chromiumembedded/cef/issues/3322 and https://magpcss.org/ceforum/viewtopic.php?f=6&t=19397");
-      gpu = FALSE;
+    if (use_gpu) {
+      GST_WARNING("GPU rendering is known not to work on macOS. Disabling it now. See https://github.com/chromiumembedded/cef/issues/3322 and https://magpcss.org/ceforum/viewtopic.php?f=6&t=19397");
+      use_gpu = FALSE;
     }
 #endif
 
-    if (!gpu) {
+    if (!use_gpu) {
       // Optimize for no gpu usage
       command_line->AppendSwitch("disable-gpu");
       command_line->AppendSwitch("disable-gpu-compositing");
     }
 
-    if (src->chromium_debug_port >= 0) {
-      command_line->AppendSwitchWithValue("remote-debugging-port", g_strdup_printf ("%i", src->chromium_debug_port));
+    if (chromium_debug_port >= 0) {
+      command_line->AppendSwitchWithValue("remote-debugging-port", std::to_string(chromium_debug_port));
     }
 
-    const gchar *extra_flags = src->chrome_extra_flags;
+    const gchar *extra_flags = has_chrome_extra_flags ? chrome_extra_flags.c_str() : NULL;
     if (!extra_flags) {
       extra_flags = g_getenv ("GST_CEF_CHROME_EXTRA_FLAGS");
     }
@@ -942,7 +991,7 @@ void BrowserApp::OnBeforeCommandLineProcessing(const CefString &process_type,
           const gchar *switch_value = equals + 1;
 
           if (pending_switch) {
-            GST_INFO_OBJECT (src, "Adding switch with value %s=%s", pending_switch, pending_value);
+            GST_INFO ("Adding switch with value %s=%s", pending_switch, pending_value);
             command_line->AppendSwitchWithValue (pending_switch, pending_value);
             g_free (pending_switch);
             g_free (pending_value);
@@ -954,7 +1003,7 @@ void BrowserApp::OnBeforeCommandLineProcessing(const CefString &process_type,
             pending_switch = g_strdup (switch_name);
             pending_value = g_strdup (switch_value);
           } else {
-            GST_INFO_OBJECT (src, "Adding switch with value %s=%s", switch_name, switch_value);
+            GST_INFO ("Adding switch with value %s=%s", switch_name, switch_value);
             command_line->AppendSwitchWithValue (switch_name, switch_value);
           }
         } else {
@@ -963,14 +1012,14 @@ void BrowserApp::OnBeforeCommandLineProcessing(const CefString &process_type,
             g_free (pending_value);
             pending_value = combined;
           } else {
-            GST_INFO_OBJECT (src, "Adding flag %s", token);
+            GST_INFO ("Adding flag %s", token);
             command_line->AppendSwitch (token);
           }
         }
       }
 
       if (pending_switch) {
-        GST_INFO_OBJECT (src, "Adding switch with value %s=%s", pending_switch, pending_value);
+        GST_INFO ("Adding switch with value %s=%s", pending_switch, pending_value);
         command_line->AppendSwitchWithValue (pending_switch, pending_value);
         g_free (pending_switch);
         g_free (pending_value);
@@ -1162,6 +1211,8 @@ static GstFlowReturn gst_cef_src_create(GstPushSrc *push_src, GstBuffer **buf)
   GList *tmp;
   GstClockTime locked_rt = GST_CLOCK_TIME_NONE;
   GstBuffer *tagged = NULL;
+  GList *audio_events;
+  GstBufferList *audio_buffers;
 
   GST_OBJECT_LOCK (src);
 
@@ -1179,27 +1230,41 @@ static GstFlowReturn gst_cef_src_create(GstPushSrc *push_src, GstBuffer **buf)
     }
   }
 
-  if (src->audio_events) {
-    for (tmp = src->audio_events; tmp; tmp = tmp->next) {
+  /* Take the audio events and the audio packets together, under the lock, so a
+   * packet never reaches the demuxer before the stream-start event that
+   * describes it. Events and packets that arrive while the lock is released
+   * below go out with the next frame. */
+  audio_events = src->audio_events;
+  src->audio_events = NULL;
+  audio_buffers = src->audio_buffers;
+  src->audio_buffers = NULL;
+
+  if (audio_events) {
+    GST_OBJECT_UNLOCK (src);
+
+    for (tmp = audio_events; tmp; tmp = tmp->next) {
       gst_pad_push_event (GST_BASE_SRC_PAD (src), (GstEvent *) tmp->data);
     }
 
-    g_list_free (src->audio_events);
-    src->audio_events = NULL;
+    g_list_free (audio_events);
+    GST_OBJECT_LOCK (src);
   }
 
-  g_assert (src->current_buffer);
   if (tagged) {
     *buf = gst_buffer_copy (tagged);
     gst_buffer_unref (tagged);
-  } else {
+  } else if (src->current_buffer) {
     *buf = gst_buffer_copy (src->current_buffer);
+  } else {
+    GST_OBJECT_UNLOCK (src);
+    if (audio_buffers)
+      gst_buffer_list_unref (audio_buffers);
+    GST_ERROR_OBJECT (src, "No current buffer available");
+    return GST_FLOW_ERROR;
   }
 
-  if (src->audio_buffers) {
-    gst_buffer_add_cef_audio_meta (*buf, src->audio_buffers);
-    src->audio_buffers = NULL;
-  }
+  if (audio_buffers)
+    gst_buffer_add_cef_audio_meta (*buf, audio_buffers);
 
   if (src->frame_lock || src->frame_tag) {
     GST_BUFFER_PTS (*buf) = locked_rt;
@@ -1930,6 +1995,8 @@ gst_cef_src_finalize (GObject *object)
   g_list_free_full (src->audio_events, (GDestroyNotify) gst_event_unref);
   src->audio_events = NULL;
 
+  g_free (src->url);
+  g_free (src->chrome_extra_flags);
   g_free (src->js_flags);
   g_free (src->cef_cache_location);
 
@@ -1938,6 +2005,8 @@ gst_cef_src_finalize (GObject *object)
 
   g_cond_clear(&src->state_cond);
   g_mutex_clear(&src->state_lock);
+
+  G_OBJECT_CLASS (parent_class)->finalize (object);
 }
 
 static void

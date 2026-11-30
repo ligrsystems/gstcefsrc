@@ -11,6 +11,7 @@
 #include <include/cef_life_span_handler.h>
 #include <include/cef_load_handler.h>
 #include <include/wrapper/cef_helpers.h>
+#include <string>
 
 #ifdef _WIN32
 class D3D11TextureReader;
@@ -114,7 +115,7 @@ struct _GstCefSrcClass {
 
 class BrowserApp : public CefApp, public CefBrowserProcessHandler {
 public:
-  BrowserApp(GstCefSrc *src);
+  explicit BrowserApp(const GstCefSrc *src);
 
   void OnBeforeCommandLineProcessing(const CefString &process_type,
                                      CefRefPtr<CefCommandLine> command_line) override;
@@ -126,7 +127,11 @@ public:
 #endif
 private:
   IMPLEMENT_REFCOUNTING(BrowserApp);
-  GstCefSrc *src;
+  gboolean frame_lock;
+  gboolean gpu;
+  gint chromium_debug_port;
+  bool has_chrome_extra_flags;
+  std::string chrome_extra_flags;
 };
 
 GType gst_cef_src_get_type (void);
