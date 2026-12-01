@@ -11,9 +11,18 @@
 #include <include/cef_life_span_handler.h>
 #include <include/cef_load_handler.h>
 #include <include/wrapper/cef_helpers.h>
+#include <string>
 
 #ifdef _WIN32
 class D3D11TextureReader;
+#endif
+
+#ifdef GST_CEF_ENABLE_CUDA
+#include <gst/cuda/gstcuda.h>
+class LinuxCudaFrame;
+class GpuPairQueue;
+class GpuFrameQueue;
+class GpuFrameClock;
 #endif
 
 G_BEGIN_DECLS
@@ -62,6 +71,24 @@ struct _GstCefSrc {
   cef_log_severity_t log_severity;
   gchar *cef_cache_location;
   gboolean gpu;
+#ifdef GST_CEF_ENABLE_CUDA
+  gboolean cuda_memory;
+  guint64 cuda_publish_sequence;
+  guint64 cuda_selected_sequence;
+  GpuFrameQueue* cuda_frames;
+  GpuFrameClock* cuda_clock;
+  gboolean cuda_failed;
+  gboolean cuda_stopping;
+  gboolean cuda_popup_visible;
+  gint cuda_popup_x, cuda_popup_y, cuda_popup_width, cuda_popup_height;
+  gboolean cuda_diagnostic_pairs;
+  gboolean cuda_pair_flushing;
+  guint cuda_pair_delay_us;
+  GCond cuda_pair_cond;
+  GpuPairQueue* cuda_pairs;
+  GstCudaContext* cuda_context;
+  LinuxCudaFrame* cuda_frame;
+#endif
   gboolean sandbox;
   gboolean listen_for_js_signals;
   gint chromium_debug_port;
@@ -116,7 +143,7 @@ struct _GstCefSrcClass {
 
 class BrowserApp : public CefApp, public CefBrowserProcessHandler {
 public:
-  BrowserApp(GstCefSrc *src);
+  explicit BrowserApp(const GstCefSrc *src);
 
   void OnBeforeCommandLineProcessing(const CefString &process_type,
                                      CefRefPtr<CefCommandLine> command_line) override;
@@ -128,7 +155,14 @@ public:
 #endif
 private:
   IMPLEMENT_REFCOUNTING(BrowserApp);
-  GstCefSrc *src;
+  gboolean frame_lock;
+  gboolean gpu;
+#ifdef GST_CEF_ENABLE_CUDA
+  gboolean cuda_memory;
+#endif
+  gint chromium_debug_port;
+  bool has_chrome_extra_flags;
+  std::string chrome_extra_flags;
 };
 
 GType gst_cef_src_get_type (void);
