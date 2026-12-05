@@ -129,6 +129,8 @@ struct _GstCefSrc {
   CefRefPtr<CefApp> app;
 
   GCond state_cond;
+  // Leaf lock guarding url, browser, and state. Never acquire
+  // GST_OBJECT_LOCK or audio mLock while holding state_lock.
   GMutex state_lock;
   CefSrcState state;
 
