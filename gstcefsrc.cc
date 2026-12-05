@@ -1017,10 +1017,15 @@ class BrowserClient :
       }
 #endif
 
+      std::string url;
+      g_mutex_lock (&src->state_lock);
+      url = src->url ? std::string (src->url) : std::string ();
+      g_mutex_unlock (&src->state_lock);
+
       CefRefPtr<CefBrowser> browser = CefBrowserHost::CreateBrowserSync(
         window_info,
         this,
-        std::string(src->url),
+        url,
         browser_settings,
         nullptr,
         nullptr
@@ -1029,9 +1034,9 @@ class BrowserClient :
       if (!browser) {
         GST_ERROR_OBJECT (src, "Failed to create CEF browser (CreateBrowserSync returned null)");
         g_mutex_lock (&src->state_lock);
-        src->state = CEF_SRC_OPEN;
+        src->state = CEF_SRC_FAILED;
         g_cond_signal (&src->state_cond);
-        g_mutex_unlock(&src->state_lock);
+        g_mutex_unlock (&src->state_lock);
       }
       // On success, OnAfterCreated will fire and set src->browser
     }
@@ -1262,8 +1267,12 @@ gst_cef_src_wait_locked_frame (GstCefSrc *src)
     gint64 now = g_get_monotonic_time ();
     if (now >= deadline)
       break;
-    if (src->browser)
-      CefPostTask (TID_UI, base::BindOnce (&gst_cef_send_begin_frame_on_ui_thread, src->browser));
+    CefRefPtr<CefBrowser> browser;
+    g_mutex_lock (&src->state_lock);
+    browser = src->browser;
+    g_mutex_unlock (&src->state_lock);
+    if (browser)
+      CefPostTask (TID_UI, base::BindOnce (&gst_cef_send_begin_frame_on_ui_thread, browser));
     g_cond_wait_until (&src->frame_cond, lock, MIN (now + FRAME_LOCK_RESEND_US, deadline));
   }
   if (src->flushing)
@@ -1885,6 +1894,10 @@ gst_cef_src_start(GstBaseSrc *base_src)
 #endif
   GST_OBJECT_UNLOCK (src);
 
+  g_mutex_lock (&src->state_lock);
+  src->state = CEF_SRC_CLOSED;
+  g_mutex_unlock (&src->state_lock);
+
   GST_ELEMENT_PROGRESS(src, CONTINUE, "open", ("Creating CEF browser ..."));
 
 #ifdef __APPLE__
@@ -1899,7 +1912,7 @@ gst_cef_src_start(GstBaseSrc *base_src)
     GST_ELEMENT_PROGRESS(src, CONTINUE, "open", ("Waiting for CEF browser initialization..."));
 
     g_mutex_lock(&src->state_lock);
-    while (!CefSrcStateIsOpen(src->state))
+    while (!CefSrcStateIsOpen(src->state) && src->state != CEF_SRC_FAILED)
       g_cond_wait (&src->state_cond, &src->state_lock);
     g_mutex_unlock (&src->state_lock);
 #ifdef __APPLE__
@@ -1915,7 +1928,7 @@ gst_cef_src_start(GstBaseSrc *base_src)
   }
 
   g_mutex_lock (&src->state_lock);
-  ret = src->browser != NULL;
+  ret = CefSrcStateIsOpen(src->state) && src->browser != NULL;
   g_mutex_unlock (&src->state_lock);
 
   if (ret) {
@@ -2318,20 +2331,25 @@ gst_cef_src_set_property (GObject * object, guint prop_id, const GValue * value,
   switch (prop_id) {
     case PROP_URL:
     {
-      const gchar *url;
+      const gchar *url = g_value_get_string (value);
+      CefRefPtr<CefBrowser> browser;
+      std::string url_copy;
 
-      url = g_value_get_string (value);
+      g_mutex_lock (&src->state_lock);
       g_free (src->url);
       src->url = g_strdup (url);
-
-      g_mutex_lock(&src->state_lock);
       if (CefSrcStateIsOpen(src->state) && src->browser) {
+        browser = src->browser;
+        url_copy = src->url ? std::string (src->url) : std::string ();
+      }
+      g_mutex_unlock (&src->state_lock);
+
+      if (browser) {
         CefPostTask (TID_UI,
             base::BindOnce (&gst_cef_load_url_on_ui_thread,
-                src->browser,
-                std::string (src->url)));
+                browser,
+                url_copy));
       }
-      g_mutex_unlock(&src->state_lock);
 
       break;
     }
@@ -2457,7 +2475,9 @@ gst_cef_src_get_property (GObject * object, guint prop_id, GValue * value,
 
   switch (prop_id) {
     case PROP_URL:
+      g_mutex_lock (&src->state_lock);
       g_value_set_string (value, src->url);
+      g_mutex_unlock (&src->state_lock);
       break;
     case PROP_CHROME_EXTRA_FLAGS:
       g_value_set_string (value, src->chrome_extra_flags);
