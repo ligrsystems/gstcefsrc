@@ -22,13 +22,17 @@ A CUDA-enabled build still defaults to ordinary CPU output.
 The `gpu` property controls browser rendering and does not select CUDA output.
 CEF initializes GPU settings once per process. Set `GST_CEF_GPU_ENABLED=1` before creating mixed CPU/CUDA comparison sources.
 
-Linux CUDA mode defaults to `use-angle=gl-egl` and `ozone-platform=x11` during CEF startup.
+Linux CUDA mode defaults to `use-angle=vulkan` and `ozone-platform=x11` during CEF startup.
 The plugin applies these defaults after parsing `chrome-extra-flags` or `GST_CEF_CHROME_EXTRA_FLAGS`.
 Explicit switches retain their values. CPU mode does not add these defaults.
 The first source initializes CEF for the whole process.
-If a CPU source initializes CEF first, also set `GST_CEF_CHROME_EXTRA_FLAGS=use-angle=gl-egl,ozone-platform=x11` before startup.
+If a CPU source initializes CEF first, also set `GST_CEF_CHROME_EXTRA_FLAGS=use-angle=vulkan,ozone-platform=x11` before startup.
 
-These defaults require an X11 display and native EGL DMA-BUF import for the allocated buffer's format and modifier.
+ANGLE Vulkan exposes coherent 5-argument pixel local storage (`VK_EXT_fragment_shader_interlock`) alongside DMA-BUF import with modifiers.
+By contrast, `use-angle=gl-egl` falls back to OpenGL ES 3.2 in ANGLE `DisplayEGL`.
+On NVIDIA drivers, OpenGL ES 3.2 disables coherent pixel local storage and stalls heavy Rive overlays.
+These defaults require an X11 display, a Vulkan ICD manifest for `libGLX_nvidia.so.0`, and native DMA-BUF import for the buffer's format and modifier.
+Do not add `--enable-features=Vulkan` for Skia; Skia Ganesh over ANGLE Vulkan is the supported path.
 ANGLE's GLX backend does not expose the required DMA-BUF import extension.
 Ozone headless has no native pixmap GL importer in this CEF version.
 An unsupported explicit backend can therefore fail before the accelerated paint callback.
