@@ -30,3 +30,5 @@ trap 'rm -rf "$work_dir"' EXIT
 "$work_dir/alpha-test"
 "${CXX:-c++}" -std=c++14 -O2 -Wall -Wextra -Werror -I. tests/gpu_alpha_test.cc -o "$work_dir/gpu-alpha-test"
 "$work_dir/gpu-alpha-test"
+"${CXX:-c++}" -std=c++14 -O2 -Wall -Wextra -Werror -I. tests/tag_test.cc -o "$work_dir/tag-test"
+"$work_dir/tag-test"
