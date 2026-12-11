@@ -118,6 +118,72 @@ gst_cef_tag_not_before (gint64 a, gint64 b)
   return ((a - b) & FRAME_TAG_MASK) < 0x800000;
 }
 
+/* Called with GST_OBJECT_LOCK(src) held. Releases all cached tagged paints. */
+static void
+gst_cef_src_clear_tags_locked (GstCefSrc *src)
+{
+  for (guint i = 0; i < src->tag_count; i++)
+    gst_buffer_unref (src->tag_bufs[i]);
+  src->tag_count = 0;
+}
+
+/* Called with GST_OBJECT_LOCK(src) held. True when wait_tagged_frame must stop waiting. */
+static inline gboolean
+gst_cef_src_tag_wait_stop (const GstCefSrc *src)
+{
+  if (src->flushing)
+    return TRUE;
+#ifdef GST_CEF_ENABLE_CUDA
+  if (src->cuda_memory && (src->cuda_failed || src->cuda_stopping || src->cuda_pair_flushing))
+    return TRUE;
+#endif
+  return FALSE;
+}
+
+/* Called with GST_OBJECT_LOCK(src) held. Records a view paint for frame-tag matching
+ * (shared by CPU OnPaint and Linux CUDA OnAcceleratedPaint). */
+static void
+gst_cef_src_record_tagged_paint_locked (GstCefSrc *src, GstBuffer *buffer, gint64 tag)
+{
+  gint64 painted_at = g_get_monotonic_time ();
+  if (tag < 0) {
+    src->ft_untagged++;
+    src->last_untagged_us = painted_at;
+    /* A waiting request may give up on tags (FRAME_TAG_FALLBACK_FRAMES). */
+    g_cond_broadcast (&src->frame_cond);
+  } else {
+    src->last_tagged_us = painted_at;
+    guint slot;
+    if (src->tag_count < FRAME_TAG_RING) {
+      slot = src->tag_count++;
+    } else {
+      gst_buffer_unref (src->tag_bufs[0]);
+      memmove (&src->tag_bufs[0], &src->tag_bufs[1], sizeof (GstBuffer *) * (FRAME_TAG_RING - 1));
+      memmove (&src->tag_ids[0], &src->tag_ids[1], sizeof (gint64) * (FRAME_TAG_RING - 1));
+      slot = FRAME_TAG_RING - 1;
+    }
+    src->tag_bufs[slot] = gst_buffer_ref (buffer);
+    src->tag_ids[slot] = tag;
+    src->paint_seq++;
+    g_cond_broadcast (&src->frame_cond);
+  }
+}
+
+/* Called with GST_OBJECT_LOCK(src) held. Logs view paint rate once per second (ceflock INFO). */
+static void
+gst_cef_src_note_view_paint_locked (GstCefSrc *src)
+{
+  gint64 now = g_get_monotonic_time ();
+  src->fl_paints_window++;
+  if (now - src->fl_paints_window_start >= G_USEC_PER_SEC) {
+    if (src->fl_paints_window_start)
+      GST_CAT_INFO_OBJECT (cef_lock_debug, src, "paints/s %.1f",
+          src->fl_paints_window * (gdouble) G_USEC_PER_SEC / (now - src->fl_paints_window_start));
+    src->fl_paints_window = 0;
+    src->fl_paints_window_start = now;
+  }
+}
+
 using CefStatus = enum : guint8 {
   // CEF was either unloaded successfully or not yet loaded.
   CEF_STATUS_NOT_LOADED = 0U,
@@ -374,6 +440,7 @@ class RenderHandler : public CefRenderHandler
         const bool first_error = !src->cuda_failed;
         src->cuda_failed = TRUE;
         g_cond_broadcast(&src->cuda_pair_cond);
+        g_cond_broadcast(&src->frame_cond);
         GST_OBJECT_UNLOCK(src);
         if (first_error) GST_ELEMENT_ERROR(src, RESOURCE, FAILED,
             ("CPU paint received while CUDA output was requested"), (nullptr));
@@ -424,43 +491,11 @@ class RenderHandler : public CefRenderHandler
 
       GST_OBJECT_LOCK (src);
       gst_buffer_replace (&(src->current_buffer), new_buffer);
-      if (src->frame_tag && type == PET_VIEW) {
-        gint64 painted_at = g_get_monotonic_time ();
-        if (tag < 0) {
-          src->ft_untagged++;
-          src->last_untagged_us = painted_at;
-          /* A waiting request may give up on tags (FRAME_TAG_FALLBACK_FRAMES). */
-          g_cond_broadcast (&src->frame_cond);
-        } else {
-          src->last_tagged_us = painted_at;
-          guint slot;
-          if (src->tag_count < FRAME_TAG_RING) {
-            slot = src->tag_count++;
-          } else {
-            gst_buffer_unref (src->tag_bufs[0]);
-            memmove (&src->tag_bufs[0], &src->tag_bufs[1], sizeof (GstBuffer *) * (FRAME_TAG_RING - 1));
-            memmove (&src->tag_ids[0], &src->tag_ids[1], sizeof (gint64) * (FRAME_TAG_RING - 1));
-            slot = FRAME_TAG_RING - 1;
-          }
-          src->tag_bufs[slot] = gst_buffer_ref (new_buffer);
-          src->tag_ids[slot] = tag;
-          src->paint_seq++;
-          g_cond_broadcast (&src->frame_cond);
-        }
-      }
+      if (src->frame_tag && type == PET_VIEW)
+        gst_cef_src_record_tagged_paint_locked (src, new_buffer, tag);
       gst_buffer_unref (new_buffer);
-      if (type == PET_VIEW) {
-        /* Paint rate, logged once a second (ceflock INFO). */
-        gint64 now = g_get_monotonic_time ();
-        src->fl_paints_window++;
-        if (now - src->fl_paints_window_start >= G_USEC_PER_SEC) {
-          if (src->fl_paints_window_start)
-            GST_CAT_INFO_OBJECT (cef_lock_debug, src, "paints/s %.1f",
-                src->fl_paints_window * (gdouble) G_USEC_PER_SEC / (now - src->fl_paints_window_start));
-          src->fl_paints_window = 0;
-          src->fl_paints_window_start = now;
-        }
-      }
+      if (type == PET_VIEW)
+        gst_cef_src_note_view_paint_locked (src);
       if (src->frame_lock && type == PET_VIEW) {
         src->paint_seq++;
         if (src->fl_begin_frame_at) {
@@ -503,6 +538,7 @@ class RenderHandler : public CefRenderHandler
       }
       std::string error;
       GstBuffer* buffer = nullptr;
+      int64_t tag = -1;
       if (type == PET_POPUP) {
         GST_LOG_OBJECT(src, "Accelerated native popup frame");
         if (src->cuda_diagnostic_pairs) error = "native popups are outside the paired full-frame diagnostic contract";
@@ -519,7 +555,7 @@ class RenderHandler : public CefRenderHandler
               info.format, info.plane_count, info.extra.coded_size.width, info.extra.coded_size.height,
               info.extra.visible_rect.x, info.extra.visible_rect.y, info.extra.visible_rect.width,
               info.extra.visible_rect.height, info.planes[0].stride, info.planes[0].offset, info.modifier);
-        buffer = src->cuda_frame->Copy(info, error);
+        buffer = src->cuda_frame->Copy(info, error, src->frame_tag ? &tag : nullptr);
         if (buffer && src->cuda_diagnostic_pairs) {
           // CEF still owns this callback. Re-import the same borrowed frame after
           // the delay; copying A's owned memory would hide producer readiness bugs.
@@ -535,7 +571,13 @@ class RenderHandler : public CefRenderHandler
         }
       }
       if (buffer) {
-        if (!src->cuda_diagnostic_pairs) {
+        if (src->frame_tag) {
+          gst_buffer_replace(&src->current_buffer, buffer);
+          if (type == PET_VIEW) {
+            gst_cef_src_record_tagged_paint_locked(src, buffer, tag);
+            gst_cef_src_note_view_paint_locked(src);
+          }
+        } else if (!src->cuda_diagnostic_pairs) {
           ++src->cuda_publish_sequence;
           const guint64 dropped = src->cuda_frames->Push(buffer, src->cuda_publish_sequence);
           if (dropped) GST_CAT_LOG_OBJECT(cef_cadence_debug, src, "cadence drop seq=%" G_GUINT64_FORMAT, dropped);
@@ -550,6 +592,7 @@ class RenderHandler : public CefRenderHandler
       } else {
         src->cuda_failed = TRUE;
         g_cond_broadcast(&src->cuda_pair_cond);
+        g_cond_broadcast(&src->frame_cond);
       }
       GST_OBJECT_UNLOCK(src);
       if (!buffer) GST_ELEMENT_ERROR(src, RESOURCE, FAILED,
@@ -656,6 +699,7 @@ class RenderHandler : public CefRenderHandler
       if (!error.empty()) {
         src->cuda_failed = TRUE;
         g_cond_broadcast(&src->cuda_pair_cond);
+        g_cond_broadcast(&src->frame_cond);
       }
       GST_LOG_OBJECT(src, "Native popup: visible=%d rect=%d,%d %dx%d", src->cuda_popup_visible,
           src->cuda_popup_x, src->cuda_popup_y, src->cuda_popup_width, src->cuda_popup_height);
@@ -1314,9 +1358,9 @@ gst_cef_src_wait_tagged_frame (GstCefSrc *src, GstBuffer **out)
   gint64 deadline;
 
   *out = NULL;
-  while (g_queue_is_empty (src->frame_requests) && !src->flushing)
+  while (g_queue_is_empty (src->frame_requests) && !gst_cef_src_tag_wait_stop (src))
     g_cond_wait (&src->frame_cond, lock);
-  if (src->flushing)
+  if (gst_cef_src_tag_wait_stop (src))
     return GST_CLOCK_TIME_NONE;
 
   req = (CefFrameRequest *) g_queue_pop_head (src->frame_requests);
@@ -1329,7 +1373,7 @@ gst_cef_src_wait_tagged_frame (GstCefSrc *src, GstBuffer **out)
    * the newest paint goes out unpaired, instead of an older tagged paint for
    * ever (a frozen overlay). */
   deadline = g_get_monotonic_time () + (gint64) (src->frame_lock_timeout / GST_USECOND);
-  while (!src->flushing) {
+  while (!gst_cef_src_tag_wait_stop (src)) {
     if (src->tag_count > 0 && gst_cef_tag_not_before (src->tag_ids[src->tag_count - 1], want))
       break;
     if (gst_cef_src_tags_lost (src))
@@ -1337,7 +1381,7 @@ gst_cef_src_wait_tagged_frame (GstCefSrc *src, GstBuffer **out)
     if (!g_cond_wait_until (&src->frame_cond, lock, deadline))
       break;
   }
-  if (src->flushing)
+  if (gst_cef_src_tag_wait_stop (src))
     return GST_CLOCK_TIME_NONE;
 
   /* Exact paint, else the newest paint before it (a repeat). Unpaired, *out
@@ -1451,7 +1495,7 @@ static GstFlowReturn gst_cef_src_create(GstPushSrc *push_src, GstBuffer **buf)
   GstClockTime cuda_pts = GST_CLOCK_TIME_NONE;
   bool cuda_discont = false;
   GstBuffer *cuda_pair_buf = NULL;
-  if (src->cuda_memory && !src->cuda_diagnostic_pairs) {
+  if (src->cuda_memory && !src->cuda_diagnostic_pairs && !src->frame_tag) {
     const GstFlowReturn result = gst_cef_src_wait_cuda_frame(src, &cuda_pts, &cuda_discont);
     if (result != GST_FLOW_OK) return result;
   }
@@ -1491,8 +1535,13 @@ static GstFlowReturn gst_cef_src_create(GstPushSrc *push_src, GstBuffer **buf)
   if (src->frame_tag) {
     locked_rt = gst_cef_src_wait_tagged_frame (src, &tagged);
     if (!GST_CLOCK_TIME_IS_VALID (locked_rt)) {
+      GstFlowReturn flow = GST_FLOW_FLUSHING;
+#ifdef GST_CEF_ENABLE_CUDA
+      if (src->cuda_memory && src->cuda_failed)
+        flow = GST_FLOW_ERROR;
+#endif
       GST_OBJECT_UNLOCK (src);
-      return GST_FLOW_FLUSHING;
+      return flow;
     }
   } else if (src->frame_lock) {
     locked_rt = gst_cef_src_wait_locked_frame (src);
@@ -1543,7 +1592,7 @@ static GstFlowReturn gst_cef_src_create(GstPushSrc *push_src, GstBuffer **buf)
 #endif
   {
 #ifdef GST_CEF_ENABLE_CUDA
-    if (src->cuda_memory)
+    if (src->cuda_memory && !src->frame_tag)
       src->cuda_frames->Select(&src->current_buffer, &src->cuda_selected_sequence);
 #endif
     if (tagged) {
@@ -1579,7 +1628,7 @@ static GstFlowReturn gst_cef_src_create(GstPushSrc *push_src, GstBuffer **buf)
   }
   GST_BUFFER_DURATION (*buf) = gst_util_uint64_scale (GST_SECOND, src->vinfo.fps_d, src->vinfo.fps_n);
 #ifdef GST_CEF_ENABLE_CUDA
-  if (src->cuda_memory && !src->cuda_diagnostic_pairs)
+  if (src->cuda_memory && !src->cuda_diagnostic_pairs && !src->frame_tag)
     GST_CAT_LOG_OBJECT(cef_cadence_debug, src, "cadence select seq=%" G_GUINT64_FORMAT " frame=%" G_GUINT64_FORMAT " pts_ns=%" G_GUINT64_FORMAT " monotonic_us=%" G_GINT64_FORMAT,
         src->cuda_selected_sequence, src->n_frames, GST_BUFFER_PTS(*buf), g_get_monotonic_time());
 #endif
@@ -1838,9 +1887,9 @@ gst_cef_src_start(GstBaseSrc *base_src)
   GstCefSrc *src = GST_CEF_SRC (base_src);
 
 #ifdef GST_CEF_ENABLE_CUDA
-  if (src->cuda_memory && src->frame_tag) {
+  if (src->cuda_diagnostic_pairs && src->frame_tag) {
     GST_ELEMENT_ERROR(src, RESOURCE, SETTINGS,
-        ("cuda-memory cannot be combined with frame-tag"), (nullptr));
+        ("cuda-diagnostic-pairs cannot be combined with frame-tag"), (nullptr));
     return FALSE;
   }
   if (src->cuda_diagnostic_pairs) {
@@ -1977,6 +2026,7 @@ gst_cef_src_stop (GstBaseSrc *base_src)
   src->cuda_frames->CancelResume();
   src->cuda_frames->Clear();
   g_cond_broadcast(&src->cuda_pair_cond);
+  g_cond_broadcast(&src->frame_cond);
   GST_OBJECT_UNLOCK(src);
 #endif
 
@@ -2002,9 +2052,7 @@ gst_cef_src_stop (GstBaseSrc *base_src)
   GST_OBJECT_LOCK (src);
   gst_buffer_replace (&src->current_buffer, NULL);
   g_queue_clear_full (src->frame_requests, g_free);
-  for (guint i = 0; i < src->tag_count; i++)
-    gst_buffer_unref (src->tag_bufs[i]);
-  src->tag_count = 0;
+  gst_cef_src_clear_tags_locked (src);
 #ifdef GST_CEF_ENABLE_CUDA
   if (src->cuda_pairs) src->cuda_pairs->Clear();
   src->cuda_popup_visible = FALSE;
@@ -2089,7 +2137,10 @@ gst_cef_src_unlock_stop (GstBaseSrc * base_src)
       gst_cef_src_apply_popup_locked(source, error);
       source->cuda_frames->FinishResume();
       const bool popup_visible = source->cuda_popup_visible;
-      if (!error.empty()) source->cuda_failed = TRUE;
+      if (!error.empty()) {
+        source->cuda_failed = TRUE;
+        g_cond_broadcast(&source->frame_cond);
+      }
       GST_OBJECT_UNLOCK(source);
       if (!error.empty()) {
         GST_ELEMENT_ERROR(source, RESOURCE, FAILED, ("CUDA popup resume failed"), ("%s", error.c_str()));
@@ -2247,8 +2298,8 @@ gst_cef_src_set_caps (GstBaseSrc * base_src, GstCaps * caps)
     GST_ERROR_OBJECT (src, "cuda-memory must match negotiated CUDA caps");
     return FALSE;
   }
-  if (src->cuda_memory && src->frame_tag) {
-    GST_ERROR_OBJECT (src, "cuda-memory cannot be combined with frame-tag");
+  if (src->cuda_diagnostic_pairs && src->frame_tag) {
+    GST_ERROR_OBJECT (src, "cuda-diagnostic-pairs cannot be combined with frame-tag");
     return FALSE;
   }
   // Context discovery can call set_context; do not hold the object lock here.
@@ -2260,6 +2311,7 @@ gst_cef_src_set_caps (GstBaseSrc * base_src, GstCaps * caps)
   int fps;
   GST_OBJECT_LOCK (src);
   src->vinfo = negotiated;
+  gst_cef_src_clear_tags_locked (src);
 #ifdef GST_CEF_ENABLE_CUDA
   if (cuda_caps) {
     if (src->cuda_diagnostic_pairs) {
