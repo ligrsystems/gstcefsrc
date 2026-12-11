@@ -1,6 +1,7 @@
 #include "linux_cuda_frame.h"
 #include "gpu_frame_layout.h"
 #include "gpu_popup_layout.h"
+#include "gstceftag.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #define GL_GLEXT_PROTOTYPES
@@ -166,7 +167,8 @@ struct LinuxCudaFrame::Impl {
     return initialized;
   }
 
-  GstBuffer* Output(CUarray source, std::string& error) {
+  GstBuffer* Output(CUarray source, std::string& error, int64_t* tag_out = nullptr) {
+    if (tag_out) *tag_out = -1;
     if (!setup_error.empty()) { error = setup_error; return nullptr; }
     GstBuffer* output = nullptr;
     GstFlowReturn flow = gst_buffer_pool_acquire_buffer(pool, &output, nullptr);
@@ -180,19 +182,39 @@ struct LinuxCudaFrame::Impl {
     CudaScope current(cuda);
     bool ok = current.active;
     if (!ok) error = "cannot push CUDA context";
+    CUstream handle = gst_cuda_stream_get_handle(stream);
+    const CUdeviceptr dst_base = reinterpret_cast<CUdeviceptr>(map.data) + cm->info.offset[0];
     if (ok && source) {
       CUDA_MEMCPY2D copy = {};
       copy.srcMemoryType = CU_MEMORYTYPE_ARRAY; copy.srcArray = source;
       copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
-      copy.dstDevice = reinterpret_cast<CUdeviceptr>(map.data) + cm->info.offset[0];
+      copy.dstDevice = dst_base;
       copy.dstPitch = cm->info.stride[0]; copy.WidthInBytes = size_t(info.width) * 4; copy.Height = info.height;
-      ok = cuda_ok(CuMemcpy2DAsync(&copy, gst_cuda_stream_get_handle(stream)), "copy staging array into owned CUDA buffer", error);
+      ok = cuda_ok(CuMemcpy2DAsync(&copy, handle), "copy staging array into owned CUDA buffer", error);
     } else if (ok) {
-      ok = cuda_ok(CuMemsetD2D8Async(reinterpret_cast<CUdeviceptr>(map.data) + cm->info.offset[0],
-          cm->info.stride[0], 0, size_t(info.width) * 4, info.height, gst_cuda_stream_get_handle(stream)), "clear CUDA frame", error);
+      ok = cuda_ok(CuMemsetD2D8Async(dst_base, cm->info.stride[0], 0,
+          size_t(info.width) * 4, info.height, handle), "clear CUDA frame", error);
     }
-    // Complete the owned copy before the CEF callback releases its borrowed frame.
-    if (ok) ok = cuda_ok(CuStreamSynchronize(gst_cuda_stream_get_handle(stream)), "complete CUDA frame", error);
+    uint8_t tag_pixels[FRAME_TAG_PIXELS * 4];
+    size_t tag_offset = 0;
+    const bool read_tag = ok && source && tag_out &&
+        gst_cef_frame_tag_offset(info.width, info.height, cm->info.stride[0], &tag_offset);
+    if (read_tag) {
+      ok = cuda_ok(CuMemcpyDtoHAsync(tag_pixels, dst_base + tag_offset, sizeof(tag_pixels), handle),
+          "read CUDA frame tag", error);
+    }
+    // Complete the owned copy (and optional 44-byte tag read) before the CEF callback releases its borrowed frame.
+    if (ok) ok = cuda_ok(CuStreamSynchronize(handle), "complete CUDA frame", error);
+    if (ok && read_tag) {
+      const int64_t tag = gst_cef_read_frame_tag_pixels(tag_pixels);
+      *tag_out = tag;
+      if (tag >= 0) {
+        // The tag is not part of the picture: clear those 11 pixels to transparent black in VRAM.
+        ok = cuda_ok(CuMemsetD2D8Async(dst_base + tag_offset, cm->info.stride[0], 0,
+            sizeof(tag_pixels), 1, handle), "clear CUDA frame tag", error);
+        if (ok) ok = cuda_ok(CuStreamSynchronize(handle), "complete CUDA frame tag clear", error);
+      }
+    }
     gst_memory_unmap(memory, &map);
     if (!ok) { gst_buffer_unref(output); return nullptr; }
     return output;
@@ -236,7 +258,7 @@ struct LinuxCudaFrame::Impl {
     popup.has_pixels = false;
   }
 
-  GstBuffer* Emit(CUgraphicsResource source, std::string& error) {
+  GstBuffer* Emit(CUgraphicsResource source, std::string& error, int64_t* tag_out = nullptr) {
     CudaScope current(cuda);
     if (!current.active) { error = "cannot push CUDA context"; return nullptr; }
     CUstream handle = gst_cuda_stream_get_handle(stream);
@@ -244,7 +266,7 @@ struct LinuxCudaFrame::Impl {
     CUarray array = nullptr;
     GstBuffer* output = nullptr;
     if (cuda_ok(CuGraphicsSubResourceGetMappedArray(&array, source, 0, 0), "get staging array", error))
-      output = Output(array, error);
+      output = Output(array, error, tag_out);
     if (!cuda_ok(CuGraphicsUnmapResources(1, &source, handle), "unmap staging texture", error)) {
       if (output) gst_buffer_unref(output);
       output = nullptr;
@@ -256,10 +278,10 @@ struct LinuxCudaFrame::Impl {
     return output;
   }
 
-  GstBuffer* Compose(std::string& error) {
+  GstBuffer* Compose(std::string& error, int64_t* tag_out = nullptr) {
     if (!have_view) return nullptr;
     const auto clip = cef_gpu::clip_popup(info.width, info.height, popup.rect);
-    if (!popup.visible || !popup.has_pixels || clip.width == 0) return Emit(resource, error);
+    if (!popup.visible || !popup.has_pixels || clip.width == 0) return Emit(resource, error, tag_out);
     if (!composite_resource) {
       if (!Surface(composite_texture, composite_framebuffer, info.width, info.height, error)) return nullptr;
       // Both textures store BGRA byte order: base_frame holds straight alpha,
@@ -308,7 +330,7 @@ struct LinuxCudaFrame::Impl {
     glBindVertexArray(vao); glDrawArrays(GL_TRIANGLES, 0, 3); glFinish();
     GLenum result = glGetError();
     if (result != GL_NO_ERROR) { error = "GPU popup composition failed: GL " + std::to_string(result); return nullptr; }
-    return Emit(composite_resource, error);
+    return Emit(composite_resource, error, tag_out);
   }
 
   ~Impl() {
@@ -336,11 +358,11 @@ LinuxCudaFrame::LinuxCudaFrame(GstCudaContext* c, const GstVideoInfo& info, GstC
 LinuxCudaFrame::~LinuxCudaFrame() = default;
 GstBuffer* LinuxCudaFrame::Blank(std::string& error) { return impl_->Output(nullptr, error); }
 
-GstBuffer* LinuxCudaFrame::Copy(const CefAcceleratedPaintInfo& frame, std::string& error) {
-  return CopyFrame(frame, false, error);
+GstBuffer* LinuxCudaFrame::Copy(const CefAcceleratedPaintInfo& frame, std::string& error, int64_t* tag_out) {
+  return CopyFrame(frame, false, error, tag_out);
 }
 GstBuffer* LinuxCudaFrame::CopyPopup(const CefAcceleratedPaintInfo& frame, std::string& error) {
-  return CopyFrame(frame, true, error);
+  return CopyFrame(frame, true, error, nullptr);
 }
 GstBuffer* LinuxCudaFrame::UpdatePopup(bool visible, const CefRect& rect, std::string& error) {
   auto& p = *impl_;
@@ -351,10 +373,10 @@ GstBuffer* LinuxCudaFrame::UpdatePopup(bool visible, const CefRect& rect, std::s
   if (!p.Init(error)) return nullptr;
   if (change.clear_pixels) p.ClearPopup();
   // Hide and resize restore the clean base immediately. No view repaint is needed.
-  return change.publish ? p.Compose(error) : nullptr;
+  return change.publish ? p.Compose(error, nullptr) : nullptr;
 }
 
-GstBuffer* LinuxCudaFrame::CopyFrame(const CefAcceleratedPaintInfo& frame, bool popup, std::string& error) {
+GstBuffer* LinuxCudaFrame::CopyFrame(const CefAcceleratedPaintInfo& frame, bool popup, std::string& error, int64_t* tag_out) {
   auto& p = *impl_;
   if (popup && (!p.popup.visible || p.popup.rect.width <= 0 || p.popup.rect.height <= 0)) return nullptr;
   if (!CEF_MEMBER_EXISTS(&frame, extra) || !CEF_MEMBER_EXISTS(&frame.extra, visible_rect)) {
@@ -416,5 +438,5 @@ GstBuffer* LinuxCudaFrame::CopyFrame(const CefAcceleratedPaintInfo& frame, bool 
   if (gl_error != GL_NO_ERROR) { error = "GPU staging copy failed: GL " + std::to_string(gl_error); return nullptr; }
   if (popup) p.popup.has_pixels = true;
   else p.have_view = true;
-  return p.Compose(error);
+  return p.Compose(error, tag_out);
 }

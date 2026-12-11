@@ -140,6 +140,62 @@ main ()
   {
     std::vector<uint8_t> f (8 * 1 * 4, 255);
     CHECK (gst_cef_read_frame_tag (f.data (), 8, 1) == -1, "an 8 px frame reads a tag");
+    CHECK (gst_cef_read_frame_tag (nullptr, W, H) == -1, "null frame reads a tag");
+    CHECK (gst_cef_read_frame_tag_pixels (nullptr) == -1, "null pixel row reads a tag");
+  }
+
+  // Offset calculation for tightly-packed and CUDA-pitched strides.
+  {
+    size_t offset = 0;
+    CHECK (gst_cef_frame_tag_offset (1920, 1080, 1920u * 4u, &offset) == 1,
+        "1080p tightly packed offset failed");
+    CHECK (offset == (size_t) (1079u * 1920u + (1920u - FRAME_TAG_PIXELS)) * 4u,
+        "1080p tightly packed offset mismatch: %zu", offset);
+
+    // CUDA 2D allocations often pad row pitch (e.g. 8192 bytes for 1920x4 = 7680).
+    CHECK (gst_cef_frame_tag_offset (1920, 1080, 8192u, &offset) == 1,
+        "1080p pitched CUDA offset failed");
+    CHECK (offset == (size_t) 1079u * 8192u + (size_t) (1920u - FRAME_TAG_PIXELS) * 4u,
+        "1080p pitched CUDA offset mismatch: %zu", offset);
+
+    // Reject invalid dimensions, insufficient stride, or null output pointer.
+    CHECK (gst_cef_frame_tag_offset (FRAME_TAG_PIXELS - 1, 1, 64u, &offset) == 0,
+        "narrow width accepted");
+    CHECK (gst_cef_frame_tag_offset (FRAME_TAG_PIXELS, 0, 64u, &offset) == 0,
+        "zero height accepted");
+    CHECK (gst_cef_frame_tag_offset (64, 4, 64u * 4u - 1u, &offset) == 0,
+        "stride smaller than width*4 accepted");
+    CHECK (gst_cef_frame_tag_offset (64, 4, 64u * 4u, nullptr) == 0,
+        "null offset_out accepted");
+  }
+
+  // Simulated 44-byte CUDA DtoH read + clear on a pitched linear BGRA frame.
+  {
+    const int pw = 64, ph = 4;
+    const size_t pitch = 512; // 256-byte padded row pitch > 64 * 4 = 256
+    const uint32_t expected_tag = 0x3a91c5;
+    std::vector<uint8_t> packed = frame_with_tag (expected_tag);
+    std::vector<uint8_t> pitched (ph * pitch, 0x77);
+    for (int y = 0; y < ph; y++) {
+      for (int x = 0; x < pw * 4; x++)
+        pitched[(size_t) y * pitch + (size_t) x] = packed[(size_t) y * (size_t) pw * 4u + (size_t) x];
+    }
+
+    size_t offset = 0;
+    CHECK (gst_cef_frame_tag_offset (pw, ph, pitch, &offset) == 1, "pitched 64x4 offset failed");
+    uint8_t copied[FRAME_TAG_PIXELS * 4];
+    for (size_t i = 0; i < sizeof (copied); i++)
+      copied[i] = pitched[offset + i];
+    CHECK (gst_cef_read_frame_tag_pixels (copied) == (int64_t) expected_tag,
+        "pitched CUDA 44-byte read failed for tag %06x", expected_tag);
+
+    // Clearing the 44 tag bytes makes the tag transparent without disturbing neighbors.
+    for (size_t i = 0; i < sizeof (copied); i++)
+      pitched[offset + i] = 0;
+    CHECK (gst_cef_read_frame_tag_pixels (pitched.data () + offset) == -1,
+        "cleared tag pixels still read as a tag");
+    CHECK (pitched[offset - 1] == 128, "pixel before tag was disturbed");
+    CHECK (pitched[offset + sizeof (copied)] == 0x77, "padding byte after tag was disturbed");
   }
 
   if (failures) {
